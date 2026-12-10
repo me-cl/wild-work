@@ -16,8 +16,10 @@ import (
 )
 
 const (
-	DefaultPowScript   = "https://chatgpt.com/backend-api/sentinel/sdk.js"
-	DefaultHeapLimit   = 4395630592
+	DefaultPowScript = "https://chatgpt.com/backend-api/sentinel/sdk.js"
+	// int64：4395630592 > math.MaxInt32，32 位目标（gomobile 的 android/arm）
+	// 用 int 会编译不过；JSON 序列化结果与 int 相同，其余平台产出不变。
+	DefaultHeapLimit   = int64(4395630592)
 	DefaultLanguage    = "zh-CN"
 	DefaultLanguages   = "en-US,en"
 	AnswerSuffix       = "~S"
@@ -133,7 +135,7 @@ func config(ua string, scriptSources []string, dataBuild string, env map[string]
 		screenSum = r[0] + r[1]
 	}
 	heap := DefaultHeapLimit
-	if v, ok := numOf(env["heap_limit"]); ok {
+	if v, ok := numOf64(env["heap_limit"]); ok {
 		heap = v
 	}
 	lang := DefaultLanguage
@@ -185,6 +187,20 @@ func numOf(v any) (int, bool) {
 		return int(x), true
 	case int64:
 		return int(x), true
+	}
+	return 0, false
+}
+
+// numOf64 服务必须容纳 >math.MaxInt32 的字段（heap_limit = 4395630592）：
+// 32 位目标（android/arm）上 int 装不下，用 int64 保证各平台产出一致。
+func numOf64(v any) (int64, bool) {
+	switch x := v.(type) {
+	case int:
+		return int64(x), true
+	case int64:
+		return x, true
+	case float64:
+		return int64(x), true
 	}
 	return 0, false
 }
