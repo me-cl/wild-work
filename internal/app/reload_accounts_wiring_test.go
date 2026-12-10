@@ -117,6 +117,8 @@ func identOf(k provider.Kind) string {
 		return "Gemini"
 	case "codearts":
 		return "CodeArts"
+	case "deepai":
+		return "DeepAI"
 	case "cline":
 		return "Cline"
 	case "officeace":
@@ -127,6 +129,14 @@ func identOf(k provider.Kind) string {
 		return "Lingxi"
 	case "doubao":
 		return "Doubao"
+	case "modelscope":
+		return "ModelScope"
+	case "modelscopeai":
+		return "ModelScopeAI"
+	case "chatgpt":
+		return "ChatGPT"
+	case "teleagent":
+		return "TeleAgent"
 	}
 	return ""
 }

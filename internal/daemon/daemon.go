@@ -26,11 +26,13 @@ import (
 
 	"wild-work/internal/app"
 	"wild-work/internal/auth"
+	"wild-work/internal/chatgpt"
 	"wild-work/internal/cline"
 	"wild-work/internal/codearts"
 	"wild-work/internal/comate"
 	"wild-work/internal/config"
 	"wild-work/internal/custom"
+	"wild-work/internal/deepai"
 	"wild-work/internal/devdump"
 	"wild-work/internal/doubao"
 	"wild-work/internal/gateway"
@@ -43,6 +45,7 @@ import (
 	"wild-work/internal/loomy"
 	"wild-work/internal/loopguard"
 	"wild-work/internal/minimax"
+	"wild-work/internal/modelscope"
 	"wild-work/internal/monkeycode"
 	"wild-work/internal/oczen"
 	"wild-work/internal/officeace"
@@ -58,6 +61,7 @@ import (
 	"wild-work/internal/scheduler"
 	"wild-work/internal/server"
 	"wild-work/internal/stats"
+	"wild-work/internal/teleagent"
 	"wild-work/internal/traework"
 	"wild-work/internal/upstream"
 	"wild-work/internal/workbuddyai"
@@ -279,12 +283,31 @@ func Start(opts Options) (*Daemon, error) {
 	if err != nil {
 		return nil, fmt.Errorf("读取 Comate 账号目录失败：%v", err)
 	}
+	// ChatGPT：网页逆向通道，凭据是网页 session 的 Cookie 族（面板粘贴 / 从 ww3 客户端导入），
+	// 文件名 chatgpt-*.json。**无 refresh 端点**（会话靠 90 天滑动续期，失效只能重登）⇒ 无保活；
+	// 网页套餐无签到、无额度查询端点 ⇒ 积分「不适用」。
+	// ⚠️ 本渠道必须走代理（chatgpt.com 境内不可达），见下方 cgUp 注释。
+	cgAuths, err := auth.LoadChatGPTDir(cfg.AuthDir)
+	if err != nil {
+		return nil, fmt.Errorf("读取 ChatGPT 账号目录失败：%v", err)
+	}
 	// Lingxi：粘贴型渠道，凭据同为 WPS 账号的 wps_sid Cookie（灵犀侧门禁独立，须灵犀已开通），
 	// 由面板「粘贴 wps_sid」写入 auths/lingxi-*.json。Cookie 不轮换 ⇒ 无 refresh/保活；
 	// 但有每日签到（领智点），由调度器按 checkinMinutes 执行。
 	lxAuths, err := auth.LoadLingxiDir(cfg.AuthDir)
 	if err != nil {
 		return nil, fmt.Errorf("读取 Lingxi 账号目录失败：%v", err)
+	}
+	// ModelScope / ModelScopeAI：粘贴型渠道，凭据是面板手工粘贴的 `ms-` Access Token
+	// （一枚 token = 一个账号）。两区是**独立服务、token 不通用** ⇒ 两个前缀两个池子，
+	// 绝不互相兜底（兜底只会换来一个误导性的 401）。
+	msAuths, err := auth.LoadModelscopeDir(cfg.AuthDir)
+	if err != nil {
+		return nil, fmt.Errorf("读取 ModelScope 账号目录失败：%v", err)
+	}
+	msaiAuths, err := auth.LoadModelscopeAIDir(cfg.AuthDir)
+	if err != nil {
+		return nil, fmt.Errorf("读取 ModelScopeAI 账号目录失败：%v", err)
 	}
 	// OfficeAce：导入型渠道，凭据由面板从本机 OfficeAce 客户端文件发现或自助 OAuth 登录写入 auths/。
 	oaAuths, err := auth.LoadOfficeAceDir(cfg.AuthDir)
@@ -322,8 +345,20 @@ func Start(opts Options) (*Daemon, error) {
 	if err != nil {
 		return nil, fmt.Errorf("读取 CodeArts 账号目录失败：%v", err)
 	}
-	log.Printf("loaded accounts: workbuddy=%d %s, traework=%d, qoder=%d, qodercn=%d, qodercom=%d, workbuddyai=%d, qwenwork=%d, glm=%d, monkeycode=%d, raccoon=%d, loomy=%d, cline=%d, comate=%d, lingxi=%d, officeace=%d, oczen=%d(匿名), kilo=%d(匿名), minimax=%d, lobsterai=%d, zcode=%d, gemini=%d, codearts=%d, doubao=%d from %s",
-		len(wbAuths), cfg.Region, len(trAuths), len(qdAuths), len(qcnAuths), len(qcmAuths), len(wbaAuths), len(qwAuths), len(glmAuths), len(mcAuths), len(rcAuths), len(lmAuths), len(clAuths), len(cmAuths), len(lxAuths), len(oaAuths), len(ocAuths), len(kiAuths), len(mimAuths), len(lobAuths), len(zcdAuths), len(gemAuths), len(caAuths), len(dbAuths), cfg.AuthDir)
+	// DeepAI Code：粘贴/登录型渠道，凭据是一枚不轮换的 API Key（无 refresh 端点）⇒
+	// 无保活、无独立签到（签到是 /theos 探测的副作用）。真多账号池，不置 SingleAccount。
+	daiAuths, err := auth.LoadDeepAIDir(cfg.AuthDir)
+	if err != nil {
+		return nil, fmt.Errorf("读取 DeepAI 账号目录失败：%v", err)
+	}
+	// TeleAgent：粘贴官方桌面端 X-Token 的渠道。token 由本工具自动 refresh 并落盘，
+	// 官方桌面端若同时运行会被轮换顶下线（owner 决议：客户端不管）。
+	taAuths, err := auth.LoadTeleAgentDir(cfg.AuthDir)
+	if err != nil {
+		return nil, fmt.Errorf("读取 TeleAgent 账号目录失败：%v", err)
+	}
+	log.Printf("loaded accounts: workbuddy=%d %s, traework=%d, qoder=%d, qodercn=%d, qodercom=%d, workbuddyai=%d, qwenwork=%d, glm=%d, monkeycode=%d, raccoon=%d, loomy=%d, cline=%d, comate=%d, lingxi=%d, modelscope=%d, modelscopeai=%d, officeace=%d, oczen=%d(匿名), kilo=%d(匿名), minimax=%d, lobsterai=%d, zcode=%d, gemini=%d, codearts=%d, deepai=%d, teleagent=%d, doubao=%d, chatgpt=%d from %s",
+		len(wbAuths), cfg.Region, len(trAuths), len(qdAuths), len(qcnAuths), len(qcmAuths), len(wbaAuths), len(qwAuths), len(glmAuths), len(mcAuths), len(rcAuths), len(lmAuths), len(clAuths), len(cmAuths), len(lxAuths), len(msAuths), len(msaiAuths), len(oaAuths), len(ocAuths), len(kiAuths), len(mimAuths), len(lobAuths), len(zcdAuths), len(gemAuths), len(caAuths), len(daiAuths), len(taAuths), len(dbAuths), len(cgAuths), cfg.AuthDir)
 
 	wbPool := pool.New(filepath.Join(stateDir, "state-workbuddy.json"))
 	for _, a := range wbAuths {
@@ -390,10 +425,27 @@ func Start(opts Options) (*Daemon, error) {
 	for _, a := range cmAuths {
 		cmPool.Add(a)
 	}
+	// ChatGPT：真多账号池（一份网页 session = 一个账号），**不置 SingleAccount**
+	// —— 账号级错误分类与同请求换号（R29）全量适用。无积分端点 ⇒ 面板「不适用」，
+	// 但**不是虚拟账号**（R130）：可删 / 可停 / 可改名。
+	cgPool := pool.New(filepath.Join(stateDir, "state-chatgpt.json"))
+	for _, a := range cgAuths {
+		cgPool.Add(a)
+	}
 	// Lingxi：真多账号池（一份 wps_sid = 一个 WPS 账号，灵犀侧开通），不置 SingleAccount。
 	lxPool := pool.New(filepath.Join(stateDir, "state-lingxi.json"))
 	for _, a := range lxAuths {
 		lxPool.Add(a)
+	}
+	// ModelScope：真多 token 池（一枚 `ms-` token = 一个账号）⇒ **不**置 SingleAccount，
+	// 账号级惩罚与同请求换号（R29）全量适用。两区各自独立池（token 不通用）。
+	msPool := pool.New(filepath.Join(stateDir, "state-modelscope.json"))
+	for _, a := range msAuths {
+		msPool.Add(a)
+	}
+	msaiPool := pool.New(filepath.Join(stateDir, "state-modelscopeai.json"))
+	for _, a := range msaiAuths {
+		msaiPool.Add(a)
 	}
 	// OfficeAce：真多账号池（每个华为账号一份凭据），不置 SingleAccount。
 	oaPool := pool.New(filepath.Join(stateDir, "state-officeace.json"))
@@ -442,6 +494,19 @@ func Start(opts Options) (*Daemon, error) {
 	for _, a := range caAuths {
 		caPool.Add(a)
 	}
+	// DeepAI Code：真多账号池（一枚 API Key = 一个账号），不置 SingleAccount。
+	// 每个账号缺机器指纹时在此生成并落盘（上游按机器指纹发放每日免费额度，
+	// 共用会让多号互相抵消——见 internal/deepai 包注释）。
+	daiPool := pool.New(filepath.Join(stateDir, "state-deepai.json"))
+	for _, a := range daiAuths {
+		deepai.EnsureMachine(a)
+		daiPool.Add(a)
+	}
+	// TeleAgent：真多账号池（一枚 X-Token = 一个官方账号），不置 SingleAccount。
+	taPool := pool.New(filepath.Join(stateDir, "state-teleagent.json"))
+	for _, a := range taAuths {
+		taPool.Add(a)
+	}
 
 	wbUp := upstream.New()
 	wbUp.HTTP.Timeout = time.Duration(cfg.Upstream.TimeoutSeconds) * time.Second
@@ -482,10 +547,28 @@ func Start(opts Options) (*Daemon, error) {
 	// Comate：与 cline 同款——非流式 client 保留总超时；StreamHTTP 不设 Timeout（R35）。
 	cmUp.HTTP.Timeout = time.Duration(cfg.Upstream.TimeoutSeconds) * time.Second
 	cmUp.StreamHTTP.Transport = cmUp.HTTP.Transport
+	// ChatGPT：出站必须复刻浏览器 TLS 指纹（stdlib 的 ClientHello 会被上游当成伪装 ⇒ 403/404），
+	// 指纹挂在 Transport 上 ⇒ 流式与非流式**必须共用同一个 Transport**，换掉等于换身份。
+	// 非流式 client 保留总超时；StreamHTTP 不设 Timeout（R35）。
+	// 代理：本包只认 HTTPS_PROXY / HTTP_PROXY（含 socks5://），本渠道是 v2 首个**必须走代理**的
+	// 渠道 —— 运维未配代理时表现为 502/403，属预期（不是本工具的 bug）。
+	cgUp := chatgpt.NewWithTimeout(time.Duration(cfg.Upstream.TimeoutSeconds) * time.Second)
+	cgUp.StreamHTTP.Transport = cgUp.HTTP.Transport
+	// 多轮续接的前缀链落在**独立文件**（spec §7）：不得进 state-chatgpt.json——
+	// 池状态由 pool 整文件覆写，一次积分刷新就会把链抹掉（R143）。
+	cgUp.SetConvStatePath(filepath.Join(stateDir, "chatgpt-convs.json"))
 	lxUp := lingxi.New()
 	// Lingxi：与 comate 同款——非流式 client 保留总超时；StreamHTTP 不设 Timeout（R35）。
 	lxUp.HTTP.Timeout = time.Duration(cfg.Upstream.TimeoutSeconds) * time.Second
 	lxUp.StreamHTTP.Transport = lxUp.HTTP.Transport
+	// ModelScope：OpenAI 兼容对话面且常流式 ⇒ 非流式 client 留总超时兜底，
+	// StreamHTTP 不设 Timeout（R35），两者共用 Transport。两区各自一个客户端（基址不同）。
+	msUp := modelscope.New(provider.ModelScope)
+	msUp.HTTP.Timeout = time.Duration(cfg.Upstream.TimeoutSeconds) * time.Second
+	msUp.StreamHTTP.Transport = msUp.HTTP.Transport
+	msaiUp := modelscope.New(provider.ModelScopeAI)
+	msaiUp.HTTP.Timeout = time.Duration(cfg.Upstream.TimeoutSeconds) * time.Second
+	msaiUp.StreamHTTP.Transport = msaiUp.HTTP.Transport
 	oaUp := officeace.New()
 	// OfficeAce 上游为华为 AgentArts 网关：恒 stream=true，长回答（含思维链）常见，
 	// 非流式 client 保留总超时兜底；StreamHTTP 不设 Timeout（R35）。
@@ -528,6 +611,9 @@ func Start(opts Options) (*Daemon, error) {
 	caUp.UnusableFile = filepath.Join(stateDir, "models-codearts.json")
 	caUp.HTTP.Timeout = time.Duration(cfg.Upstream.TimeoutSeconds) * time.Second
 	caUp.StreamHTTP.Transport = caUp.HTTP.Transport
+	// DeepAI Code / TeleAgent：与 comate 同款——非流式 client 留总超时，StreamHTTP 无总超时（R35）。
+	daiUp := deepai.NewWithTimeout(time.Duration(cfg.Upstream.TimeoutSeconds) * time.Second)
+	taUp := teleagent.NewWithTimeout(time.Duration(cfg.Upstream.TimeoutSeconds) * time.Second)
 	glmUp := glm.New()
 	// ⚠️ 只改 HTTP（非流式）的 Timeout。
 	// **不要**给 glmUp.StreamHTTP 设 Timeout —— 流式请求一旦有整体超时，
@@ -555,30 +641,35 @@ func Start(opts Options) (*Daemon, error) {
 	// 旧代理接线表就漏过 trCodeUp（两张表都漏）⇒ 同一个上游客户端变量多实例的渠道
 	// （TraeCode 与 TraeWork 各一份 Client）最容易漏，由 transport_test.go 静态锁死。
 	wrapDumps(map[string][]*http.Client{
-		provider.WorkBuddy.String():   {wbUp.HTTP, wbUp.BillingHTTP, wbUp.StreamHTTP},
-		provider.WorkBuddyAI.String(): {wbaUp.HTTP, wbaUp.StreamHTTP},
-		provider.TraeWork.String():    {trUp.HTTP, trUp.StreamHTTP},
-		provider.TraeCode.String():    {trCodeUp.HTTP, trCodeUp.StreamHTTP},
-		provider.Qoder.String():       {qdUp.HTTP, qdUp.StreamHTTP},
-		provider.QoderCN.String():     {qcnUp.HTTP, qcnUp.StreamHTTP},
-		provider.QoderCOM.String():    {qcmUp.HTTP, qcmUp.StreamHTTP},
-		provider.QwenWork.String():    {qwUp.HTTP, qwUp.StreamHTTP},
-		provider.MonkeyCode.String():  {mcUp.HTTP, mcUp.StreamHTTP},
-		provider.Raccoon.String():     {rcUp.HTTP, rcUp.StreamHTTP},
-		provider.Doubao.String():      {dbUp.HTTP, dbUp.StreamHTTP},
-		provider.Loomy.String():       {lmUp.HTTP, lmUp.StreamHTTP},
-		provider.Cline.String():       {clUp.HTTP, clUp.StreamHTTP},
-		provider.Comate.String():      {cmUp.HTTP, cmUp.StreamHTTP},
-		provider.Lingxi.String():      {lxUp.HTTP, lxUp.StreamHTTP},
-		provider.OfficeAce.String():   {oaUp.HTTP, oaUp.StreamHTTP},
-		provider.Oczen.String():       {ocUp.HTTP, ocUp.StreamHTTP},
-		provider.Kilo.String():        {kiUp.HTTP, kiUp.StreamHTTP},
-		provider.Minimax.String():     {mimUp.HTTP, mimUp.StreamHTTP},
-		provider.LobsterAI.String():   {lobUp.HTTP, lobUp.StreamHTTP},
-		provider.ZCode.String():       {zcdUp.HTTP, zcdUp.StreamHTTP},
-		provider.Gemini.String():      {gemUp.HTTP, gemUp.StreamHTTP},
-		provider.CodeArts.String():    {caUp.HTTP, caUp.StreamHTTP},
-		provider.GLM.String():         {glmUp.HTTP, glmUp.StreamHTTP},
+		provider.WorkBuddy.String():    {wbUp.HTTP, wbUp.BillingHTTP, wbUp.StreamHTTP},
+		provider.WorkBuddyAI.String():  {wbaUp.HTTP, wbaUp.StreamHTTP},
+		provider.TraeWork.String():     {trUp.HTTP, trUp.StreamHTTP},
+		provider.TraeCode.String():     {trCodeUp.HTTP, trCodeUp.StreamHTTP},
+		provider.Qoder.String():        {qdUp.HTTP, qdUp.StreamHTTP},
+		provider.QoderCN.String():      {qcnUp.HTTP, qcnUp.StreamHTTP},
+		provider.QoderCOM.String():     {qcmUp.HTTP, qcmUp.StreamHTTP},
+		provider.QwenWork.String():     {qwUp.HTTP, qwUp.StreamHTTP},
+		provider.MonkeyCode.String():   {mcUp.HTTP, mcUp.StreamHTTP},
+		provider.Raccoon.String():      {rcUp.HTTP, rcUp.StreamHTTP},
+		provider.Doubao.String():       {dbUp.HTTP, dbUp.StreamHTTP},
+		provider.Loomy.String():        {lmUp.HTTP, lmUp.StreamHTTP},
+		provider.Cline.String():        {clUp.HTTP, clUp.StreamHTTP},
+		provider.Comate.String():       {cmUp.HTTP, cmUp.StreamHTTP},
+		provider.Lingxi.String():       {lxUp.HTTP, lxUp.StreamHTTP},
+		provider.OfficeAce.String():    {oaUp.HTTP, oaUp.StreamHTTP},
+		provider.Oczen.String():        {ocUp.HTTP, ocUp.StreamHTTP},
+		provider.Kilo.String():         {kiUp.HTTP, kiUp.StreamHTTP},
+		provider.Minimax.String():      {mimUp.HTTP, mimUp.StreamHTTP},
+		provider.LobsterAI.String():    {lobUp.HTTP, lobUp.StreamHTTP},
+		provider.ZCode.String():        {zcdUp.HTTP, zcdUp.StreamHTTP},
+		provider.Gemini.String():       {gemUp.HTTP, gemUp.StreamHTTP},
+		provider.CodeArts.String():     {caUp.HTTP, caUp.StreamHTTP},
+		provider.DeepAI.String():       {daiUp.HTTP, daiUp.StreamHTTP},
+		provider.TeleAgent.String():    {taUp.HTTP, taUp.StreamHTTP},
+		provider.ChatGPT.String():      {cgUp.HTTP, cgUp.StreamHTTP},
+		provider.ModelScope.String():   {msUp.HTTP, msUp.StreamHTTP},
+		provider.ModelScopeAI.String(): {msaiUp.HTTP, msaiUp.StreamHTTP},
+		provider.GLM.String():          {glmUp.HTTP, glmUp.StreamHTTP},
 	})
 	checkinMinutes, err := config.ParseClockTimes(cfg.Schedule.CheckinTimes)
 	if err != nil {
@@ -652,8 +743,10 @@ func Start(opts Options) (*Daemon, error) {
 	// 窗口内每分钟重试既无意义又违反 §0.1；每个签到时刻单次尝试即可。
 	// KeepaliveHours 仍为显式空切片：**上游无 refresh 端点**（session 14 天，到期需重新登录/导入），
 	// 保活没有可刷的东西（refreshToken 为空，调度器会跳过并只记一条日志）。
+	// 宠物打工按档位发放，一天可领多档（见 internal/loomy/checkin.go）——
+	// MultiCheckinPerDay 关闭跨时间点去重，让各签到时刻分别领一档。
 	lmSch := scheduler.New(scheduler.Config{Pool: lmPool, Upstream: lmUp, Name: "loomy", FollowGlobalCheckin: true,
-		CheckinMinutes: checkinMinutes, KeepaliveHours: []int{}, Ledger: lg})
+		CheckinMinutes: checkinMinutes, KeepaliveHours: []int{}, Ledger: lg, MultiCheckinPerDay: true})
 	// Cline：官方 API Key **不过期**、无签到活动、无 refresh token ⇒ 定时任务全部关闭。
 	// 必须传显式空切片 []int{}（R39）：传 nil 会被 scheduler.New 的零值兜底补上默认时间，
 	// 于是每天空跑一次必然失败的签到，并在面板渲染红色「签到失败」。
@@ -664,10 +757,29 @@ func Start(opts Options) (*Daemon, error) {
 	// 于是每天空跑一次必然失败的签到，并在面板渲染红色「签到失败」。
 	cmSch := scheduler.New(scheduler.Config{Pool: cmPool, Upstream: cmUp, Name: "comate",
 		CheckinMinutes: []int{}, KeepaliveHours: []int{}, Ledger: lg})
+	// ChatGPT：无签到活动（网页套餐没有领取动作）、无 refresh 端点（会话靠滑动续期，
+	// 失效只能重登）⇒ 定时任务全部关闭。
+	// 两个字段必须传**显式空切片 []int{}**（R39）：传 nil 会被 scheduler.New 的零值兜底
+	// 补上默认时间，于是每天空跑一次必然失败的签到/保活。并**不进** FollowGlobalCheckin
+	// （否则用户在面板改一次签到时刻，这里就又长出签到任务）。
+	cgSch := scheduler.New(scheduler.Config{Pool: cgPool, Upstream: cgUp, Name: "chatgpt",
+		CheckinMinutes: []int{}, KeepaliveHours: []int{}, Ledger: lg})
 	// Lingxi：有每日签到（daily_check_in 领智点，见 internal/lingxi/checkin.go），
 	// 但 wps_sid Cookie 不过期、无 refresh token ⇒ 只开签到、不开保活。
 	// 签到时刻用全局配置（上游按天去重、无活动上线延迟，不设 CheckinRetryUntil）。
 	lxSch := scheduler.New(scheduler.Config{Pool: lxPool, Upstream: lxUp, Name: "lingxi", FollowGlobalCheckin: true,
+		CheckinMinutes: checkinMinutes, KeepaliveHours: []int{}, Ledger: lg})
+	// ModelScope 两区：**有每日魔粒领取**（领取动作 = 幂等 `GET /api/v1/users/login/info`，
+	// 见 internal/modelscope/checkin.go），但 `ms-` token 无 refresh 端点 ⇒ 不开保活。
+	//
+	// KeepaliveHours 必须传显式空切片 []int{}（R39）：传 nil 会被 scheduler.New 的零值兜底
+	// 补上默认 22:00 保活，每天空跑必然失败的 refresh。
+	// 签到时刻跟随面板全局配置（上游按天去重、无活动上线延迟，不设 CheckinRetryUntil），
+	// 且**必须**同时声明 FollowGlobalCheckin: true——否则面板改签到时间后两区不跟随，
+	// checkin_times_wiring_test 会红（R150）。
+	msSch := scheduler.New(scheduler.Config{Pool: msPool, Upstream: msUp, Name: "modelscope", FollowGlobalCheckin: true,
+		CheckinMinutes: checkinMinutes, KeepaliveHours: []int{}, Ledger: lg})
+	msaiSch := scheduler.New(scheduler.Config{Pool: msaiPool, Upstream: msaiUp, Name: "modelscopeai", FollowGlobalCheckin: true,
 		CheckinMinutes: checkinMinutes, KeepaliveHours: []int{}, Ledger: lg})
 	// OfficeAce：有每日签到（bonus/claim）但要先有临时凭据（V11 签名），保活用于续期。
 	// CheckinMinutes 用全局签到时间；KeepaliveHours 用配置保活时段（临时凭据约 2h 到期）。
@@ -705,6 +817,16 @@ func Start(opts Options) (*Daemon, error) {
 	// 签到结果按结构化状态上报），也需要 token 保活（续期后必须落盘，不变量 20）。
 	caSch := scheduler.New(scheduler.Config{Pool: caPool, Upstream: caUp, Name: "codearts", FollowGlobalCheckin: true,
 		CheckinMinutes: checkinMinutes, KeepaliveHours: cfg.Schedule.KeepaliveHours, Ledger: lg})
+	// DeepAI Code：**没有独立签到任务**——签到是 `/theos` 探测的副作用（上一次 nonce 回传），
+	// 由积分刷新路径驱动（票 04）。故两个时刻表都传**显式空切片 []int{}**（R39）：传 nil 会被
+	// 零值兜底补上默认时间，于是每天空跑一次必然失败的签到，并在面板渲染红色「签到失败」。
+	// 也**不进** FollowGlobalCheckin（用户改签到时刻不该给这条渠道长出签到任务）。
+	daiSch := scheduler.New(scheduler.Config{Pool: daiPool, Upstream: daiUp, Name: "deepai",
+		CheckinMinutes: []int{}, KeepaliveHours: []int{}, Ledger: lg})
+	// TeleAgent：有每日登录积分（GET checkTask，幂等）；保活按官方节奏每 6 小时
+	// （02/08/14/20）调一次 /cowork/auth/token-refresh，及时轮换并落盘。
+	taSch := scheduler.New(scheduler.Config{Pool: taPool, Upstream: taUp, Name: "teleagent",
+		FollowGlobalCheckin: true, CheckinMinutes: checkinMinutes, KeepaliveHours: []int{2, 8, 14, 20}, Ledger: lg})
 	// 智谱清言：签到与对话联动（当日需先对话才能领打卡进度），故保活与签到
 	// 合成一个流程（glm.Client.Keepalive 先发最小对话再签到）。
 	// 用 DailyCheckin 通道驱动：CheckinMinutes 用全局签到时间，
@@ -732,8 +854,10 @@ func Start(opts Options) (*Daemon, error) {
 		provider.GLM:        {Kind: provider.GLM, Pool: glmPool, Upstream: glmUp, StaticModels: glm.StaticModels()},
 		provider.Cline:      {Kind: provider.Cline, Pool: clPool, Upstream: clUp, StaticModels: cline.StaticModels()},
 		provider.Comate:     {Kind: provider.Comate, Pool: cmPool, Upstream: cmUp, StaticModels: comate.StaticModels()},
-		provider.Lingxi:     {Kind: provider.Lingxi, Pool: lxPool, Upstream: lxUp, StaticModels: lingxi.StaticModels()},
-		provider.OfficeAce:  {Kind: provider.OfficeAce, Pool: oaPool, Upstream: oaUp, StaticModels: officeace.StaticModels()},
+		// ChatGPT：真多账号渠道 ⇒ 不置 SingleAccount；无积分端点 ⇒ 静态兜底表只有 `auto`。
+		provider.ChatGPT:   {Kind: provider.ChatGPT, Pool: cgPool, Upstream: cgUp, StaticModels: chatgpt.StaticModels()},
+		provider.Lingxi:    {Kind: provider.Lingxi, Pool: lxPool, Upstream: lxUp, StaticModels: lingxi.StaticModels()},
+		provider.OfficeAce: {Kind: provider.OfficeAce, Pool: oaPool, Upstream: oaUp, StaticModels: officeace.StaticModels()},
 		// 注意：GLM **不**置 SingleAccount。
 		//
 		// 早期误判：以为「凭据轮换后不可人工恢复」就该按单账号处理。但
@@ -763,32 +887,47 @@ func Start(opts Options) (*Daemon, error) {
 		// CodeArts：真多账号渠道 ⇒ 不置 SingleAccount。
 		provider.CodeArts: {Kind: provider.CodeArts, Pool: caPool, Upstream: caUp, StaticModels: codearts.StaticModels(),
 			ModelFilter: caUp.FilterUnusable},
+		// DeepAI Code：真多账号渠道 ⇒ 不置 SingleAccount（错误分类 + 池内轮换都适用）。
+		// 静态兜底 = 编译期快照 27 条（上游 28 个里剔除只认 /responses 的 gpt-6-astra）。
+		provider.DeepAI: {Kind: provider.DeepAI, Pool: daiPool, Upstream: daiUp, StaticModels: deepai.StaticModels()},
+		// TeleAgent：对话面 OpenAI 兼容；StaticModels 是离线兜底，动态目录来自
+		// /api/v1/model-options（FetchModels / FetchModelPricing 共用一次出站）。
+		provider.TeleAgent: {Kind: provider.TeleAgent, Pool: taPool, Upstream: taUp, StaticModels: teleagent.StaticModels()},
+		// ModelScope 两区：真多 token 池 ⇒ 不置 SingleAccount（错误分类 + 池内轮换都适用）。
+		// StaticModels 只是最小静态集（票 02 补「静态表 ∪ 上游 /v1/models」）。
+		provider.ModelScope:   {Kind: provider.ModelScope, Pool: msPool, Upstream: msUp, StaticModels: modelscope.StaticModels()},
+		provider.ModelScopeAI: {Kind: provider.ModelScopeAI, Pool: msaiPool, Upstream: msaiUp, StaticModels: modelscope.StaticModels()},
 	}
 	appRuntimes := map[provider.Kind]*app.Runtime{
-		provider.WorkBuddy:   {Kind: provider.WorkBuddy, Pool: wbPool, Upstream: wbUp, Scheduler: wbSch},
-		provider.WorkBuddyAI: {Kind: provider.WorkBuddyAI, Pool: wbaPool, Upstream: wbaUp, Scheduler: wbaSch},
-		provider.TraeWork:    {Kind: provider.TraeWork, Pool: trPool, Upstream: trUp, Scheduler: trSch},
-		provider.TraeCode:    {Kind: provider.TraeCode, Pool: trPool, Upstream: trCodeUp, Alias: true}, // 别名渠道：无独立 Scheduler，账号聚合/签到/刷新均由 TraeWork 负责
-		provider.Qoder:       {Kind: provider.Qoder, Pool: qdPool, Upstream: qdUp, Scheduler: qdSch},
-		provider.QoderCN:     {Kind: provider.QoderCN, Pool: qcnPool, Upstream: qcnUp, Scheduler: qcnSch},
-		provider.QoderCOM:    {Kind: provider.QoderCOM, Pool: qcmPool, Upstream: qcmUp, Scheduler: qcmSch},
-		provider.QwenWork:    {Kind: provider.QwenWork, Pool: qwPool, Upstream: qwUp, Scheduler: qwSch},
-		provider.MonkeyCode:  {Kind: provider.MonkeyCode, Pool: mcPool, Upstream: mcUp, Scheduler: mcSch},
-		provider.Raccoon:     {Kind: provider.Raccoon, Pool: rcPool, Upstream: rcUp, Scheduler: rcSch},
-		provider.Doubao:      {Kind: provider.Doubao, Pool: dbPool, Upstream: dbUp, Scheduler: dbSch},
-		provider.Loomy:       {Kind: provider.Loomy, Pool: lmPool, Upstream: lmUp, Scheduler: lmSch},
-		provider.GLM:         {Kind: provider.GLM, Pool: glmPool, Upstream: glmUp, Scheduler: glmSch},
-		provider.Cline:       {Kind: provider.Cline, Pool: clPool, Upstream: clUp, Scheduler: clSch},
-		provider.Comate:      {Kind: provider.Comate, Pool: cmPool, Upstream: cmUp, Scheduler: cmSch},
-		provider.Lingxi:      {Kind: provider.Lingxi, Pool: lxPool, Upstream: lxUp, Scheduler: lxSch},
-		provider.OfficeAce:   {Kind: provider.OfficeAce, Pool: oaPool, Upstream: oaUp, Scheduler: oaSch},
-		provider.Oczen:       {Kind: provider.Oczen, Pool: ocPool, Upstream: ocUp, Scheduler: ocSch},
-		provider.Kilo:        {Kind: provider.Kilo, Pool: kiPool, Upstream: kiUp, Scheduler: kiSch},
-		provider.Minimax:     {Kind: provider.Minimax, Pool: mimPool, Upstream: mimUp, Scheduler: mimSch},
-		provider.LobsterAI:   {Kind: provider.LobsterAI, Pool: lobPool, Upstream: lobUp, Scheduler: lobSch},
-		provider.ZCode:       {Kind: provider.ZCode, Pool: zcdPool, Upstream: zcdUp, Scheduler: zcdSch},
-		provider.Gemini:      {Kind: provider.Gemini, Pool: gemPool, Upstream: gemUp, Scheduler: gemSch},
-		provider.CodeArts:    {Kind: provider.CodeArts, Pool: caPool, Upstream: caUp, Scheduler: caSch},
+		provider.WorkBuddy:    {Kind: provider.WorkBuddy, Pool: wbPool, Upstream: wbUp, Scheduler: wbSch},
+		provider.WorkBuddyAI:  {Kind: provider.WorkBuddyAI, Pool: wbaPool, Upstream: wbaUp, Scheduler: wbaSch},
+		provider.TraeWork:     {Kind: provider.TraeWork, Pool: trPool, Upstream: trUp, Scheduler: trSch},
+		provider.TraeCode:     {Kind: provider.TraeCode, Pool: trPool, Upstream: trCodeUp, Alias: true}, // 别名渠道：无独立 Scheduler，账号聚合/签到/刷新均由 TraeWork 负责
+		provider.Qoder:        {Kind: provider.Qoder, Pool: qdPool, Upstream: qdUp, Scheduler: qdSch},
+		provider.QoderCN:      {Kind: provider.QoderCN, Pool: qcnPool, Upstream: qcnUp, Scheduler: qcnSch},
+		provider.QoderCOM:     {Kind: provider.QoderCOM, Pool: qcmPool, Upstream: qcmUp, Scheduler: qcmSch},
+		provider.QwenWork:     {Kind: provider.QwenWork, Pool: qwPool, Upstream: qwUp, Scheduler: qwSch},
+		provider.MonkeyCode:   {Kind: provider.MonkeyCode, Pool: mcPool, Upstream: mcUp, Scheduler: mcSch},
+		provider.Raccoon:      {Kind: provider.Raccoon, Pool: rcPool, Upstream: rcUp, Scheduler: rcSch},
+		provider.Doubao:       {Kind: provider.Doubao, Pool: dbPool, Upstream: dbUp, Scheduler: dbSch},
+		provider.Loomy:        {Kind: provider.Loomy, Pool: lmPool, Upstream: lmUp, Scheduler: lmSch},
+		provider.GLM:          {Kind: provider.GLM, Pool: glmPool, Upstream: glmUp, Scheduler: glmSch},
+		provider.Cline:        {Kind: provider.Cline, Pool: clPool, Upstream: clUp, Scheduler: clSch},
+		provider.Comate:       {Kind: provider.Comate, Pool: cmPool, Upstream: cmUp, Scheduler: cmSch},
+		provider.ChatGPT:      {Kind: provider.ChatGPT, Pool: cgPool, Upstream: cgUp, Scheduler: cgSch},
+		provider.Lingxi:       {Kind: provider.Lingxi, Pool: lxPool, Upstream: lxUp, Scheduler: lxSch},
+		provider.OfficeAce:    {Kind: provider.OfficeAce, Pool: oaPool, Upstream: oaUp, Scheduler: oaSch},
+		provider.Oczen:        {Kind: provider.Oczen, Pool: ocPool, Upstream: ocUp, Scheduler: ocSch},
+		provider.Kilo:         {Kind: provider.Kilo, Pool: kiPool, Upstream: kiUp, Scheduler: kiSch},
+		provider.Minimax:      {Kind: provider.Minimax, Pool: mimPool, Upstream: mimUp, Scheduler: mimSch},
+		provider.LobsterAI:    {Kind: provider.LobsterAI, Pool: lobPool, Upstream: lobUp, Scheduler: lobSch},
+		provider.ZCode:        {Kind: provider.ZCode, Pool: zcdPool, Upstream: zcdUp, Scheduler: zcdSch},
+		provider.Gemini:       {Kind: provider.Gemini, Pool: gemPool, Upstream: gemUp, Scheduler: gemSch},
+		provider.CodeArts:     {Kind: provider.CodeArts, Pool: caPool, Upstream: caUp, Scheduler: caSch},
+		provider.DeepAI:       {Kind: provider.DeepAI, Pool: daiPool, Upstream: daiUp, Scheduler: daiSch},
+		provider.TeleAgent:    {Kind: provider.TeleAgent, Pool: taPool, Upstream: taUp, Scheduler: taSch},
+		provider.ModelScope:   {Kind: provider.ModelScope, Pool: msPool, Upstream: msUp, Scheduler: msSch},
+		provider.ModelScopeAI: {Kind: provider.ModelScopeAI, Pool: msaiPool, Upstream: msaiUp, Scheduler: msaiSch},
 	}
 
 	initCustomServerRts, initCustomAppRts, customNames := buildCustomRuntimes(cfg.CustomChannels, stateDir, upstreamTimeout)
@@ -833,6 +972,9 @@ func Start(opts Options) (*Daemon, error) {
 	// 结果必须写日志——面板的「签到成功/失败」标签与 stats 的签到收入都读日志。
 	rcSch.SetCheckinObserver(func(r scheduler.CheckinResult) { appInst.NotifyCheckin("raccoon", r) })
 	rcSch.SetRefreshObserver(func(uid string, ok bool, msg string) { appInst.NotifyRefresh("raccoon", uid, ok, msg) })
+	taSch.SetCheckinObserver(func(r scheduler.CheckinResult) { appInst.NotifyCheckin("teleagent", r) })
+	// 保活/请求路径都会自动 refresh；观察器把成功与失败写进日志与面板刷新事件。
+	taSch.SetRefreshObserver(func(uid string, ok bool, msg string) { appInst.NotifyRefresh("teleagent", uid, ok, msg) })
 	dbSch.SetCheckinObserver(func(r scheduler.CheckinResult) { appInst.NotifyCheckin("doubao", r) })
 	dbSch.SetRefreshObserver(func(uid string, ok bool, msg string) { appInst.NotifyRefresh("doubao", uid, ok, msg) })
 	oaSch.SetCheckinObserver(func(r scheduler.CheckinResult) { appInst.NotifyCheckin("officeace", r) })
@@ -856,6 +998,7 @@ func Start(opts Options) (*Daemon, error) {
 		ReasoningEfforts:  cfg.ReasoningEfforts,                     // 启动时载入思考强度映射（同上）
 		MaxRequestBody:    int64(cfg.Server.MaxRequestBodyMB) << 20, // 0 = server 默认 128MiB
 		StickyMaxRequests: cfg.Server.StickyMaxRequests,
+		RepairToolPairing: cfg.RepairToolPairing, // 启动时载入悬空 tool_call 修补开关（默认开，二开保留）
 		WebUI:             opts.WebFS,
 		AttachAPI:         appInst.HandleAPI,
 	})
@@ -907,6 +1050,9 @@ func Start(opts Options) (*Daemon, error) {
 	appInst.SetReasoningEffortsSyncer(func(efforts map[string]string) {
 		inner.SetReasoningEfforts(efforts)
 	})
+	// 面板保存「悬空 tool_call 修补」开关时热更新内层 handler（R179）：
+	// 修补发生在 server 转发前，开关不加锁就丢掉热更新、造成「面板显示已关但仍修补」。
+	appInst.SetRepairToolPairingSyncer(func(on bool) { inner.SetRepairToolPairing(on) })
 	// 面板保存自定义渠道时热更新内层 handler、app 运行时与兼容层路由表（R66）
 	appInst.SetCustomChannelsSyncer(func(customChannels []custom.ChannelConfig) {
 		newServerRts, newAppRts, newNames := buildCustomRuntimes(customChannels, stateDir, upstreamTimeout)
@@ -974,7 +1120,15 @@ func Start(opts Options) (*Daemon, error) {
 	// Comate 的 Run 同样不可漏（R34）：本渠道当前无任何定时任务，Run 只会阻塞等
 	// ctx/配置变更；但漏了它，将来给它加任务就会静默不跑。
 	go cmSch.Run(sctx)
+	// ChatGPT 的 Run 同样不可漏（R34）：本渠道无任何定时任务，Run 只会阻塞等
+	// ctx/配置变更；但漏了它，将来给它加任务就会静默不跑。
+	go cgSch.Run(sctx)
 	// Lingxi 的 Run 不可漏（R34）：本渠道有每日签到任务。
+	// DeepAI 的 Run 同样不可漏（R34）：本渠道当前无定时任务（签到是 /theos 的副作用），
+	// Run 只会阻塞等 ctx/配置变更；但漏了它，将来给它加任务就会静默不跑。
+	go daiSch.Run(sctx)
+	// TeleAgent 的 Run 不可漏（R34）：本渠道有每日登录积分领取任务。
+	go taSch.Run(sctx)
 	go lxSch.Run(sctx)
 	// OfficeAce 的 Run 不可漏（R34）：本渠道有签到与保活。
 	go oaSch.Run(sctx)
@@ -991,6 +1145,10 @@ func Start(opts Options) (*Daemon, error) {
 	go gemSch.Run(sctx)
 	// CodeArts 的 Run 不可漏（R34）：本渠道有签到与保活两条定时任务。
 	go caSch.Run(sctx)
+	// ModelScope 两区的 Run 同样不可漏（R34）：本渠道有每日魔粒领取任务，
+	// 漏了它签到就静默不跑（面板永远停在「未签到」）。
+	go msSch.Run(sctx)
+	go msaiSch.Run(sctx)
 
 	// 积分自动刷新覆盖全部渠道：
 	// - workbuddyai / qoder 无签到活动，不自动刷就会一直显示旧值或 0；
@@ -1024,6 +1182,16 @@ func Start(opts Options) (*Daemon, error) {
 		// Lingxi 有 credits/balance 余额端点（智点）：不纳入就只在每日签到时刷一次，
 		// 对话消耗后面板数字最长滞后一个签到周期（2026-10-29 审查 W2 补登）。
 		provider.Lingxi,
+		// ModelScope 两区的魔粒余额端点在**主站**（modelscope.cn / .ai，见
+		// internal/modelscope/credits.go）：不纳入就只在首次验证 token 时刷一次，
+		// 对话消耗后面板数字永远停在旧值。两区各自独立、互不兜底。
+		provider.ModelScope, provider.ModelScopeAI,
+		// DeepAI 的余额（Theos）在 /deepai_code/theos：不纳入就永远显示 0；而且这条
+		// 探测本身**就是签到**（回传上一轮 nonce），刷新周期停了签到也就停了。
+		provider.DeepAI,
+		// TeleAgent 的积分明细在 /user/portal/points/detail：不纳入就只在签到时刷一次，
+		// 对话消耗后面板数字最长滞后一个签到周期。
+		provider.TeleAgent,
 	}, app.CreditRefreshInterval)
 
 	// 启动即刷新「模型列表 + 费率」，之后每 30 分钟。

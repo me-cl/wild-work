@@ -277,6 +277,11 @@ func TestClassifyQuotaVsQueue(t *testing.T) {
 	}{
 		{"额度码 4291", 200, `{"text":"[DONE]","error_code":"InferHub.4291.200","error_msg":"free quota exhausted"}`, provider.ErrHardCredit},
 		{"额度措辞", 200, `{"error_code":"InferHub.x","error_msg":"insufficient quota for this model"}`, provider.ErrHardCredit},
+		// R166：积分账户耗尽（真实报文，HTTP 400）绝不能落 ErrBadParams，否则不冷却/不换号/降级链不触发。
+		{"积分耗尽 TM.00001050", 400, `{"error_code":"TM.00001050","error_msg":"您的积分已耗尽，请关注活动积分领取活动或者[升级套餐](https://console.huaweicloud.com/devcloud/)"}`, provider.ErrHardCredit},
+		{"积分耗尽中文措辞", 400, `{"error_code":"TM.xxx","error_msg":"您的积分已耗尽"}`, provider.ErrHardCredit},
+		// 码后接非数字的纪律（R75）：`TM.000010500` 不得被前缀误命中 ⇒ 不归 hard_credit（回落到 400 请求级）。
+		{"TM.000010500 不得命中", 400, `{"error_code":"TM.000010500","error_msg":"其他原因"}`, provider.ErrBadParams},
 		{"排队码 TM.00001041", 200, `{"error_code":"TM.00001041","error_msg":"排队中，请稍后"}`, provider.ErrSoftRate},
 		{"排队码 81111", 429, `{"error_code":"APIG.0308","error_msg":"81111 too many requests"}`, provider.ErrSoftRate},
 		{"独立 429", 200, `{"error_code":"TM.x","error_msg":"HTTP 429 rate limited"}`, provider.ErrSoftRate},
@@ -339,6 +344,56 @@ func TestStreamEmbeddedErrorCode(t *testing.T) {
 	}
 	if strings.Count(out, "data: [DONE]") != 1 {
 		t.Fatalf("必须恰好一个 [DONE]，实际:\n%s", out)
+	}
+}
+
+// TestStreamCreditExhaustedHint 积分账户耗尽（TM.00001050）流内同样要：
+// ① 归 ErrHardCredit（可换号 + 长冷却）；② 恢复说明**不得**写「UTC+8 自然日重置」。
+func TestStreamCreditExhaustedHint(t *testing.T) {
+	payload := `{"text":"[DONE]","error_code":"TM.00001050","error_msg":"您的积分已耗尽，请关注活动积分领取活动或者升级套餐"}`
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, "data:"+payload+"\n")
+		_, _ = io.WriteString(w, "data:[DONE]\n")
+	}))
+	defer srv.Close()
+
+	c := NewWithBase(srv.URL)
+	rc, status, _, err := c.ChatStream(makeAuth("u1"), []byte(`{"model":"deepseek-v4.1-flash","messages":[{"role":"user","content":"x"}]}`))
+	if err != nil || status != 200 {
+		t.Fatalf("ChatStream status=%d err=%v", status, err)
+	}
+	defer rc.Close()
+
+	rec := httptest.NewRecorder()
+	_, serr := c.Stream(rec, rc, "codearts/deepseek-v4.1-flash")
+	if serr == nil {
+		t.Fatal("内嵌 error_code 必须返回错误")
+	}
+	se, ok := serr.(*StreamError)
+	if !ok {
+		t.Fatalf("错误类型 = %T, want *StreamError", serr)
+	}
+	if se.Kind() != provider.ErrHardCredit {
+		t.Fatalf("TM.00001050 必须归 ErrHardCredit，得到 %s", se.Kind())
+	}
+	if se.Status != http.StatusPaymentRequired {
+		t.Fatalf("合成状态码应为 402，得到 %d", se.Status)
+	}
+	msg := se.Error()
+	if strings.Contains(msg, "UTC+8") || strings.Contains(msg, "重置，预计") {
+		t.Fatalf("积分账户没有自动重置时刻，不得贴 benefit 重置提示：%s", msg)
+	}
+	if !strings.Contains(msg, "积分已耗尽") || !strings.Contains(msg, "不会自动重置") {
+		t.Fatalf("提示应指向领取活动积分/升级套餐：%s", msg)
+	}
+	// 客户端仍必须收到带真实错误码的 error 帧，且恰好一个 [DONE]。
+	out := rec.Body.String()
+	if !strings.Contains(out, "TM.00001050") {
+		t.Fatalf("客户端必须收到带错误码的 error 帧：\n%s", out)
+	}
+	if strings.Count(out, "data: [DONE]") != 1 {
+		t.Fatalf("必须恰好一个 [DONE]：\n%s", out)
 	}
 }
 
@@ -814,9 +869,11 @@ func TestFetchModelsMergeAndBenefitSet(t *testing.T) {
 		t.Error("视觉模型必须隐藏")
 	}
 	// GLM-5.2 的窗口来自静态表，动态目录不返回窗口 ⇒ 合并后应补上。
+	// 取值见 R169：静态表已按上游 contextWindow.defaultLength 对齐到 300000
+	// （原值 202752 是参考实现手抄的旧快照）。
 	for _, m := range models {
-		if m.ID == "GLM-5.2" && m.ContextWindow != 202752 {
-			t.Errorf("GLM-5.2 窗口 = %d, want 202752（静态表补齐）", m.ContextWindow)
+		if m.ID == "GLM-5.2" && m.ContextWindow != 300000 {
+			t.Errorf("GLM-5.2 窗口 = %d, want 300000（静态表补齐）", m.ContextWindow)
 		}
 	}
 	// GET 的 Content-Type 属「未签名但必需的头」（协议表），故 SignedHeaders 里没有它。
@@ -861,11 +918,17 @@ func TestFetchModelsFallsBackToStatic(t *testing.T) {
 	}
 }
 
-// TestStaticModelsShape 静态表形状（ID 去重、窗口只填协议给的 5 条）。
+// TestStaticModelsShape 静态表形状（ID 去重、窗口与上游目录对齐）。
+//
+// R169（2026-11-18）把静态表从「协议明确给出的 9 条、其中 5 条带窗口」扩到
+// 上游目录实际下发的 16 条，窗口取 contextWindow.defaultLength（三档
+// 300k/600k/1M 的取默认档）。因此这里断言「全部条目都有窗口」——
+// 再留 0=未知的条目等于让面板显示空容量，与「对齐上游」的目标相反。
+// 窗口取值本身由 vision_test.go 的 TestStaticCatalogContextWindows 逐条锁死。
 func TestStaticModelsShape(t *testing.T) {
 	ms := StaticModels()
-	if len(ms) != 9 {
-		t.Fatalf("静态表 = %d 条, want 9", len(ms))
+	if len(ms) != 16 {
+		t.Fatalf("静态表 = %d 条, want 16（对齐上游目录）", len(ms))
 	}
 	seen := map[string]bool{}
 	withWindow := 0
@@ -881,8 +944,8 @@ func TestStaticModelsShape(t *testing.T) {
 			withWindow++
 		}
 	}
-	if withWindow != 5 {
-		t.Fatalf("有窗口的条目 = %d, want 5（协议只给了 5 条）", withWindow)
+	if withWindow != len(ms) {
+		t.Fatalf("有窗口的条目 = %d, want %d（静态表须与上游目录对齐）", withWindow, len(ms))
 	}
 }
 
@@ -928,6 +991,68 @@ func TestChatBodyDefaults(t *testing.T) {
 	// reasoning_effort / reasoning 实测无效 ⇒ 剥离。
 	if _, has := obj["reasoning_effort"]; has {
 		t.Error("reasoning_effort 必须剥离")
+	}
+}
+
+// TestUpstreamModelRewrite R176：归一化 id 出站回写上游原样 id。
+// 目录展示按协议 §2.5(b) 去日期后缀，但上游注册的是带后缀的原样 id；
+// 动态目录映射优先，staticRealIDs 兑底，未知模型原样返回。
+func TestUpstreamModelRewrite(t *testing.T) {
+	c := NewWithBase("http://127.0.0.1:1") // 不发请求，仅用缓存
+
+	// 无目录缓存：静态兑底命中 deepseek-v4.1-flash → -1017。
+	if got := c.UpstreamModel("deepseek-v4.1-flash"); got != "deepseek-v4.1-flash-1017" {
+		t.Errorf("静态兑底 rewrite = %q, want deepseek-v4.1-flash-1017", got)
+	}
+	// 未知模型原样返回。
+	if got := c.UpstreamModel("GLM-5.2"); got != "GLM-5.2" {
+		t.Errorf("未知模型被改写：%q", got)
+	}
+	// 动态目录映射优先于静态表。
+	c.storeCatalog(nil, nil, nil, map[string]string{"deepseek-v4.1-flash": "deepseek-v4.1-flash-0731"})
+	if got := c.UpstreamModel("deepseek-v4.1-flash"); got != "deepseek-v4.1-flash-0731" {
+		t.Errorf("动态映射优先：= %q, want -0731", got)
+	}
+}
+
+// TestChatBodyWritesResolvedModel R176：buildChatBody 必须回写 model 字段，
+// 保证出站 id 与上游注册一致（调用方传解析后的 id）。
+func TestChatBodyWritesResolvedModel(t *testing.T) {
+	out, err := buildChatBody([]byte(`{"model":"deepseek-v4.1-flash","messages":[{"role":"user","content":"x"}]}`), "deepseek-v4.1-flash-1017", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var obj map[string]any
+	if err := json.Unmarshal(out, &obj); err != nil {
+		t.Fatal(err)
+	}
+	if obj["model"] != "deepseek-v4.1-flash-1017" {
+		t.Errorf("出站 model = %v, want deepseek-v4.1-flash-1017", obj["model"])
+	}
+}
+
+// TestChatBodyNormalizesDeveloperRole developer role 必须归一为 system。
+//
+// 上游（InferHub/ModelArts）role 白名单不含 developer：收到 developer 就丢掉该条
+// 并回 "Message role cannot empty"。开了 reasoning 的 pi 会把 system 指令发成
+// developer，故本渠道必须显式归一。
+func TestChatBodyNormalizesDeveloperRole(t *testing.T) {
+	in := `{"model":"GLM-5.2","messages":[{"role":"developer","content":"sys"},{"role":"user","content":"x"}]}`
+	out, err := buildChatBody([]byte(in), "GLM-5.2", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var obj map[string]any
+	if err := json.Unmarshal(out, &obj); err != nil {
+		t.Fatal(err)
+	}
+	msgs := obj["messages"].([]any)
+	first := msgs[0].(map[string]any)
+	if first["role"] != "system" {
+		t.Errorf("developer role 必须归一为 system，实际 %v", first["role"])
+	}
+	if second := msgs[1].(map[string]any); second["role"] != "user" {
+		t.Errorf("其余 role 不得改动，实际 %v", second["role"])
 	}
 }
 
@@ -1031,7 +1156,7 @@ func TestChatStreamBenefitHeaderAndRetry(t *testing.T) {
 	c := NewWithBase(srv.URL)
 	// 前置：造出「首次带 maas_type」的状态。判据改成 builtin 优先后不再自动命中该模型（R143），
 	// 故这里显式写入 maas 映射；断言一字不改。
-	c.storeCatalog(nil, map[string]string{"deepseek-v4.1-flash": "benefit"}, nil)
+	c.storeCatalog(nil, map[string]string{"deepseek-v4.1-flash": "benefit"}, nil, nil)
 	rc, status, raw, err := c.ChatStream(makeAuth("u1"), []byte(`{"model":"deepseek-v4.1-flash","messages":[{"role":"user","content":"x"}]}`))
 	if err != nil {
 		t.Fatalf("ChatStream: %v", err)
@@ -1416,7 +1541,7 @@ func TestMaasTypeFollowsBuiltinCatalog(t *testing.T) {
 	if got := c.maasTypeFor("deepseek-v4.1-flash"); got != "" {
 		t.Errorf("无目录证据时不得发 maas_type，得到 %q", got)
 	}
-	c.storeCatalog(nil, maas, builtin)
+	c.storeCatalog(nil, maas, builtin, nil)
 	// ① builtin 优先：同一模型两份目录都有 ⇒ 必须不发（这是唯一能观测到优先级的用例）。
 	if got := c.maasTypeFor("deepseek-v4.1-flash"); got != "" {
 		t.Errorf("两份目录都列出时必须由 builtin 压掉 maas_type，得到 %q", got)

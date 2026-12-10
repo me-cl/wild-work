@@ -4335,3 +4335,150 @@ ledger/stats 文件，而 `App.Close()` 原先不等它收尾 —— Windows 上
 ## 验证
 
 - go build / vet / 全量单测（55 包）与前端静态检查通过；`dist/wild-work.exe` 本地重建并核对版本号。
+
+# wild-work v2.12.1
+
+## 修复
+
+- CodeArts 多账号互相覆盖（R167，PR #226，外部贡献）：新增第二个华为账号时，登录凭据会被写进第一个账号的文件（refresh_token 是单次轮转票据，覆盖后不可兑回，只能重新授权）。现改为从 refresh_token（JWS）的 user_profile 解出账号级常量 `account_id` 判同：不同账号各自成条，同账号重登只覆盖自己那条（老凭据按自身 refresh_token 现解身份，零迁移）；另有「目标文件属于另一账号则拒绝写盘」护栏。想给同一账号的两套会话分别成条，仍用面板「账号标识」（Label）显式区分。
+- 请求级 4xx 错误补日志（R168，PR #227，外部贡献）：内容拦截 / 上下文超限 / 图片无效 / body 不合格 / 上游请求级拒绝这条「不罚号、原样透传」路径此前一行日志都不写，排障只能反查客户端会话。现在透传前记 `platform/uid/model/status/kind/上游原文摘要` 并标注「不罚号、不轮换」；判定、冷却与透传行为零改动。
+
+## 验证
+
+- go build / vet / 全量单测（55 包）与前端静态检查通过；`dist/wild-work.exe` 本地重建并核对版本号。
+
+# wild-work v2.13.0
+
+## 新增
+
+- **ModelScope 双区渠道**（`modelscope/*` 国内站、`modelscopeai/*` 国际站，R165/R166，外部贡献）：粘贴 `ms-` token 多池；魔粒真实额度（余额 + 逐笔流水到期 FIFO，到期清零不再记成「消耗」）、每日魔粒自动领取（三态如实上报）、生图异步任务（submit→轮询，请求内换号，glm 同步受益）；两区 token 不通用、独立池。
+- **ChatGPT Web 渠道**（`chatgpt/*`，第 27 条内建，R169，外部贡献）：网页逆向通道（浏览器 TLS 指纹 + sentinel 对抗 + 前缀指纹链多轮续接），纯文本与生图；无工具调用、无额度端点、必须走代理；支持面板粘贴与从 ww3 客户端数据目录一键导入存量凭据。
+- **账号页列表视图**（R163/R167，外部贡献）：卡片⇄列表两视图，列表五列拆列（平台徽标列独立、分组行删除），功能按钮集中到汇总条上方。
+- **Loomy 瞬时失败原地重试**（R168，外部贡献）：上游 502/503 与快速传输层抖动在渠道客户端内重试（预算 4 次 + 10s 死线），耗尽才透传，不罚号不轮换。
+- **千问办公全量模型**（R162，PR #229，外部贡献）：`/api/chat-modes` 动态取 13 款模型（含 DeepSeek/Kimi/GLM/MiniMax），带常用别名映射；SSE 带 usage 末帧的空 delta choices 规范化为 `[]`，修复 New-API 系下游 Claude Code 断连。
+- CodeArts 积分账户耗尽（TM.00001050）归 ErrHardCredit（R170，外部贡献）：耗尽的号不再永远「健康」，冷却与降级链正常触发。
+- 账号级暂停签到（外部贡献）：多时间点按日去重，单账号可暂停。
+
+## 其他
+
+- 修复本地时间 10:00 后恒红的调度器测试时间依赖断言（外部贡献）。
+- 新增依赖：bogdanfinn/tls-client、fhttp（ChatGPT TLS 指纹）及其 fork 传递依赖，二进制体积有所增大。
+
+## 验证
+
+- go build / vet / 全量单测与前端静态检查通过；`dist/wild-work.exe` 本地重建并核对版本号。
+
+# wild-work v2.13.1
+
+## 修复
+
+- ChatGPT Web 代理解析尊重 `NO_PROXY`（R171，PR #234，外部贡献）：显式解析代理时丢失了 `ProxyFromEnvironment` 自带的排除语义，代理环境下 127.0.0.1/localhost 的本地请求/测试全被劫持到代理。现用 `x/net/http/httpproxy` 复刻官方匹配语义（后缀通配、CIDR），代理优先序不变。
+
+## 验证
+
+- go build / vet / 全量单测通过；`dist/wild-work.exe` 本地重建并核对版本号。
+
+# wild-work v2.14.0
+
+## 修复
+
+- **ZCode 渠道恢复可用：跟进上游 4.0.0 版本锁**（R172，PR #237，外部贡献）。2026-11-28 起 zcode 全部模型（两条腿）统一返回「上游返回空响应」——上游自 2026-11-03 起要求版本头 `X-ZCode-App-Version` 与请求体内嵌的身份块文本**同版**：头新于正文回 405/3012，两维都旧则回 **HTTP 200 + 零内容块**的软拒。现已把身份块全量换成官方 4.0.0 文本（cliPrefix 35 + stable 1229 = 1264 字符，sha256 逐字节锁定）、版本兜底抬到 `4.0.0`；`# Environment` / poweredBy / 桌面上下文按 4.0.0 形态移出 `system`，改为消息数组最前面一条独立的 user 轮（`<system-reminder>`）；`system` 仍严格 3 块，调用方 system 只并入末块（R125 不变）。
+- 缓存断点按官方 dress 收敛为 **4 个**（`system` 三块 + 最后一条消息的最后一个块）：此前 PR 保留了旧版的「最后一个 tool 打点」，叠加后成为 5 个、越过 Anthropic 的请求级上限且与官方形态不符（参考实现反而主动清除客户端断点）。另有注释与死字段（`envInfo.Cwd/Provider/Model`）清理。
+
+## 验证
+
+- 11 个提示词常量与官方 4.0.0 客户端文本归档逐字比对一致（离线，未打上游）；`TestChatStreamOutboundShape` 锁死「tool 不得带 `cache_control`」「断点总数恰为 4」；变异验证（加回 tool 断点）确认变红。
+- go build / vet / 全量单测通过；`dist/wild-work.exe` 本地重建并核对版本号。
+
+# wild-work v2.14.1
+
+## 修复
+
+- **悬空 tool_call 自动修补：上游断流残留不再报废整个会话**（R173，PR #238，外部贡献）。客户端多轮历史里，上游断流会留下残缺的工具调用配对，此后**每一轮**请求都被上游整体拒收（workbuddy `11148 tool_call_sequence_broken`），整个会话报废且**换模型无效**——坏的是历史而不是模型。现网关在转发前修补三种形态：**悬空调用**补一条如实标注「上游中断，结果缺失」的合成结果、**孤儿结果**删除（含重复结果、结果先于声明）、**隔断/乱序**按声明顺序重排到紧跟 assistant 的位置。断流最多损失一步（重试即续），配对完整时零改动零开销。
+- 判据实现收敛为**唯一真源** `internal/upstream.RepairToolPairing`（FIFO 顺序感知配对），server 层转发前调用 ⇒ 覆盖**全部**渠道（含完全不走渠道 `PrepareBody` 的自定义渠道）；渠道侧既有的 `repack/cleanup` 降为「id 为空」的兜底并注释分工。同一 id 被两条 assistant 重复声明（断流重试把消息记重）这种形态，集合口径会漏、只有 FIFO 判据能发现。
+- 新增设置项 `repair_tool_pairing`（**默认开启**，面板可关、保存即热生效、支持 `WILDWORK_REPAIR_TOOL_PAIRING` 环境变量）。代价已写进面板说明：修补触发即重排消息，上游 prompt cache 前缀失效一次；断流最多损失一步。
+
+## 合入收尾（相对 PR 原样收窄）
+
+- 删除 `internal/server` 里的第四份重复实现（同一请求会被两层用不同判据先后处理）。
+- 删除 `humanize11148`：它只接在 2/5 个出口上、且改写上游 ≥400 错误体违反「上游错误原文透传」的既有纪律；可操作性改由修补日志与面板说明承担。
+- 删除 `body_log` 下把**完整请求体**写入 `data/ledger/fullbody-last.json` 的逻辑（硬编码路径与真实 ledger 目录无关，且把「上下文摘要（前 200 字）」这个既有诊断开关的爆炸半径放大成整段会话明文落盘）。
+- 删除 `ReqRow.InTok` 与 `modelEntry.inTok/outTok`（只在非流式分支赋值、无任何读取点）。
+
+## 验证
+
+- 新增回归 26 例：`internal/upstream`（15 例，含重复声明/其它字段保留/幂等且进渠道侧兜底零改动/预筛性能护栏）、`internal/server`（5 例真实 handler 路径，含开关开·关·热更新三轮）、`internal/config`（4 例，含「显式关闭必须落盘、重载不复活」）、`internal/app`（2 例，写盘+推 syncer+状态回显）。
+- 变异验证 7 处全部实测变红（预筛恒真 / 干净历史也重建 / 不补合成结果 / server 不调修补 / 热更新空实现 / 默认关 / app 不推 syncer）。
+- `go build` / `go vet` / 全量单测（55 包）与 `scripts/ui-static-check.mjs` 全通过；`dist/wild-work.exe` 本地重建并核对版本号。
+
+# wild-work v2.15.0
+
+## 新增
+
+- **新渠道：DeepAI Code（`deepai/*`，第 28 条）**（R173，合入 fork `jswh/wild-work`）。桌面端网页逆向通道：鉴权头是 `Api-Key`（不是 `Authorization`）、出站身份是桌面端 Node fetch（UA `node`）、并带计费车道常量与机器指纹头。四条入口共用一条落盘通道——**浏览器 PKCE 登录**、**粘贴回调地址**（跨机唯一解）、**粘贴 API Key**（零费用目录校验）、**从本机桌面端导入**；`username` 相同即覆盖既有文件，避免「重登换 Key ⇒ 多出一个账号 ⇒ 日额度被摊薄」。
+- **新渠道：TeleAgent（`teleagent/*`，第 29 条）**（R177/R178）。中国电信 TeleAI 超级 Cowork：**浏览器登录自动捕获网页 `operationToken`**（粘贴桌面端 X-Token 作为兜底），对话面要求 X-SuperAgent v1 HMAC 签名，有真实积分明细与每日登录积分。token 与官方桌面端共用，本工具**每 6 小时自动 refresh 并落盘**，官方桌面端同时运行会被轮换顶下线（owner 决议：客户端不管）。
+- **账号级出口（每号一个代理）**（R173/R174）。新增 `auth.Auth.Proxy` 与 `POST /api/account/proxy`，当前只对 DeepAI 开放白名单：住宅 IP 到期就地改出口、不用删号重加；解析失败**拒绝直连**并报错，不会悄悄退回直连让你以为在用独立出口。与「设置 → 备用上游通道」（R57）互不复用。
+- **账号页渠道显示/隐藏**（R174）。工具栏 `⛭` 逐渠道勾选显隐，可整体隐藏「添加账号」面板；偏好只存 `localStorage`，**不影响后端路由/签到/额度刷新**；汇总条保留「已隐藏 N 渠道」原位入口一键恢复。原「改名」弹层升级为「账号设置（显示名 + 出口）」。
+
+## 改进
+
+- **CodeArts：目录归一化 id 出站回写上游原样 id**（R176）。上游把 `deepseek-v4.1-flash` 的注册 id 换成带日期后缀的 `deepseek-v4.1-flash-1017`，裸名请求回「无权调用该模型」；现动态目录自动记录「归一化 → 原样」映射并静态兜底，出站前回写。
+- **CodeArts：出站体归一 `developer` role**。上游 role 白名单不含 developer，收到就丢掉该条并回 `Message role cannot empty`；本渠道不复用 `upstream.PrepareBody`，故在 `buildChatBody` 里显式归一。
+- **Loomy：chat 出站补齐官方归因头族**（`ChatId` / `MsgId` / `InvokeOrigin` / `X-Loomy-Request-Purpose`），`ChatId` 按「账号 + 首条 user 文本」稳定派生（同会话多轮不变、跨会话/跨账号隔离），`MsgId` 每次逻辑请求新生成、重试复用；`loomy-version` 升到 `0.9.39`。目录面/积分面改为**只发 token**（与官方客户端一致，去掉 Authorization 双写与 traceparent/loomy-version）。
+- **调度：无独立 refresh token 的渠道也能保活**。新增 `provider.CanRefreshToken` 能力判据（`AccessTokenRefresher` 接口），TeleAgent 这类「轮换凭据就是 access token 本身」的渠道可以续期，而 ModelScope 这类**没有续期端点**的粘贴型渠道仍不会被误判成可刷新。
+
+## 合入收尾
+
+- **决议号按 R123 顺延**：原 master 的 R173（悬空 tool_call 修补）→ **R179**；fork 自带的 R173/R174/R175/R176 → **R176/R177/R178/R179**，并同步四处（AGENTS 索引、`docs/决议项.md` 表体、两处范围标记 `R1–R179`、正文自引用与代码注释引用）。新增 R173（DeepAI Code）、R174（渠道显隐 + 账号设置出口）。
+- 文档同步：`README.md` 渠道表与计数（27 → 29 条内建）、`docs/渠道接入备忘.md`（DeepAI / TeleAgent 两节、决议引用归位）、`docs/渠道配色规范.md`（29 个渠道，`deepai #134e4a` / `teleagent #1c788c` 两个已知弱邻对已登记）、`AGENTS.md` §3 渠道清单按 R142 显示名字节序重排。
+- `scripts/ui-static-check.mjs` 新增场景 1.100（渠道显隐 + 账号设置出口共 10 条断言），锁定「显隐只存 localStorage」「`applyAddAccountVisibility` 是唯一开关点」「点已隐藏 chip 打开设置而非筛选」「出口栏只对白名单渠道渲染」。
+
+## 验证
+
+- `go build ./... && go vet ./...` 全绿；`go test ./...` 85 个包全通过；`node scripts/ui-static-check.mjs` 全通过。
+- 新增回归：`internal/deepai` 71 例（头族/机器指纹/形状兜底只重试一次/分类全表 14 行/`/theos` 字符串与负余额/静默锁/`(uid,model)` 短路/流式改写与截断不补 `[DONE]`/出口解析与 NO_PROXY/目录剔除 responses-only）、`internal/teleagent` 19 例（签名向量/分类顺序/JWT/本地模型 400/积分合并与最早到期/签到三态/refresh 轮换）、`internal/login_*` 与 `internal/app` 的登录落盘与重载守卫、`internal/codearts` 的出站 id 与 developer role、`internal/loomy` 的归因头稳定性与作用域、`internal/scheduler` 的 access-only 保活。
+- **上游请求纪律（§0.1）**：本版本对上游的实测仅限 fork 作者已记录的单发定性（DeepAI 全部「未实证」项已在决议条目点名；TeleAgent 的签名与 refresh 协议来自参考实现、未抓包），本轮合入**未新增任何真实上游请求**。
+
+# wild-work v2.15.1
+
+## 修复
+
+- **Loomy 短信登录表单改由面板承载（R180，合入 PR #243）**。网关跑在手机 Termux / 远程主机（监听 `0.0.0.0:7863`）时，从另一台电脑打开面板添加 Loomy，点「登录」新标签页必然打不开 —— 旧实现由 `internal/login_loomy` 的 `Start` 用 `net.Listen("tcp","127.0.0.1:0")` 在**网关机**起登录引导页并把 `http://127.0.0.1:<port>/` 当 `auth_url` 回给前端，而 `window.open` 解析出的 `127.0.0.1` 是**用户那台电脑**的环回口，那里没有监听 ⇒ 该渠道整体不可添加；已有账号 14 天到期后也没有重登入口。
+  - `Start` 不再监听任何端口、返回值恒为空串（幂等复用同一会话，保留 4 分钟 `flowTTL` 与 R128 的 msgid 服务端持有）；删除 `guide.go`（引导页 HTML + 三个 handler）。
+  - 两个动作变成面板端点 `POST /api/login/loomy/send_code`、`POST /api/login/loomy/submit`（走 `guardMux` 继承面板鉴权；msgid 全程只在服务端、**不回给前端**）；新增导出 `SubmitCode(phone, code)` 承载 msgid 三级兜底与 `isCurrent` 守卫。
+  - 前端换成面板弹层（手机号 / 验证码 / 获取验证码 60s 倒计时 / 登录 / 取消），并**同时起 `startLoginPoll()`**（账号由后端 `pollLogin` 落盘刷新，不轮询就永远停在「正在保存账号…」）；取消时调 `/api/login/cancel` 收尾。
+  - **安全硬闸**：这两个端点会替任何人向任意手机号发短信、试验证码，故「非环回监听 **且** 未设 `admin_password`」⇒ `409` 要求先设密码（手改 `config.json` 能绕过 `SetListen` 的准入，故在端点处再挡一次）。
+
+## 说明
+
+- 本版本为 R180 的补丁发版，无其它行为变更；`AGENTS.md` 索引与 `docs/决议项.md` 范围标记同步为 **R1–R180**。
+
+## 验证
+
+- `go build ./... && go vet ./...` 全绿；`go test ./...`（全部包）全通过；`node scripts/ui-static-check.mjs` 全通过。
+- 新增回归：`internal/login_loomy` 12 例（下发失败就地重试 / 提交不传 msgid / 状态不含 msgid 与凭据 / 收尾后提交拒绝且不触上游 / 跨会话 msgid / 无记录本地拒 / 字段变体 / 信封 code 非白名单 / 顶层 msgid / 缺 msgid 报协议 / desc 透传 / 已取消会话不复活）+ `internal/app/loomy_login_api_test.go` 4 例（路由注册 / 非法号码本地拒 / 409 硬闸 / 未登录 401）+ `scripts/ui-static-check.mjs`（不再 `window.open` / 必须起轮询 / 弹层三件套 / 只发手机号+验证码 / 取消通知后端）。
+- **上游请求纪律（§0.1）**：本轮合入未新增任何真实上游请求（真机验证为 fork 作者在手机网关上的既有记录）。
+# wild-work v2.15.2
+
+## 新增
+
+- **小浣熊：授权链接 + 粘贴回调登录（无桌面环境可用）**（合入 PR #245）。网关跑在 WSL/NAS/docker 等**无桌面环境**时，旧「网页版登录」要拉起网关机的本地浏览器（报"未找到 Edge/Chrome"）而网关机根本没有浏览器。新增路径：面板生成**一次性 state + 授权页 URL** → 用户复制到**任意浏览器实例**打开登录 → 把 `office-raccoon://auth/callback?code=…` 深链（或浏览器 Cookie 里的 `xhx_token`）粘回面板提交。`state` 逐字校验、code 单次有效（识别 `200035` 失效码）、与 A2A 同协议。多账号互不挤登录态（各账号在自选的浏览器实例里各自登录）。
+- **小浣熊：CDP 浏览器接管登录（可选自动化路径）**。复用 comate 的 `login.comate_browser_cdp` 配置，经 `cdp.Attach` 接管用户**已在跑**的浏览器开登录页自动捕获 `xhx_token`；`attached` 模式结束只解引用、**绝不杀用户浏览器**。配置了且端口通时前端自动优先走它，否则回落授权链接路径。
+- **小浣熊：新手任务（首次电脑端/手机端登录奖励）**。面板 raccoon 账号卡片加「新手任务」按钮，逐条领取首次登录奖励；`granted=false`（早已领过）幂等落定不重复加分。台账**按 uid 分桶**存独立文件 `onboarding-raccoon.json`（旧的全局一份格式读取时自动丢弃，避免把 A 号的领取记录错标到 B 号）。
+
+## 决议变更（owner 决议 2026-12-07）
+
+- **删除 R30/R32 与 §0.2 相关红线**：本项目是逆向渠道集成，不可能完全无风险。原「不模拟 App 登录 / 跨端伪装触发额度发放」（R32）、「不做薅羊毛式自动化」（R30）两条红线**已废止**；此类登录奖励/额度领取自动化可按需实现，**风险由使用者自负**。`docs/决议项.md`、`AGENTS.md` §0.2/§1 索引同步删除，残留引用加注「已废止」。
+
+## 已知限制
+
+- `xhx_token` 有效期约 30 天，过期需重贴（与 A2A 同约束）。
+- IAM token 无 refresh 段是正常形态（新版 OIDC）。
+- 授权链接 15 分钟 TTL。
+
+## 验证
+
+- `go build ./... && go vet ./...` 全绿；`go test ./...`（全部包）全通过；`node scripts/ui-static-check.mjs` 全通过；前端 `node --check` 通过。
+- 新增回归：`internal/login_raccoon`（state 不匹配拒绝且不发兑换请求 / code 失效码 / Bearer 剥离 / `xhx_token` 三形态提取 / 死端点报错可读 / attached 语义锁）、`internal/raccoon`（双端身份头逐字锁 / 台账幂等不打上游 / 按 uid 分桶跨账号隔离 / 坏 JSON 退空 / 旧格式丢弃）。
+- 真机验证（fork 作者）：WSL 网关 + Windows 浏览器完成登录、新号领取两条任务入账。
+- **上游请求纪律（§0.1）**：本轮合入未新增任何真实上游请求（真机验证为 PR 作者的既有记录）。
